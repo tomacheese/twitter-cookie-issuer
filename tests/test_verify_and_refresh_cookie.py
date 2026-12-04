@@ -3,12 +3,21 @@
 goto が timeout で失敗しても、page.url が既に成功条件 (x.com/home) を
 満たしていれば VALID として扱うべきという契約を検証する。
 """
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from patchright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from src.login import VerificationResult, verify_and_refresh_cookie
+import src.login as login_module
+from src.login import (
+    IndeterminateVerificationError,
+    VerificationResult,
+    get_cookies,
+    verify_and_refresh_cookie,
+)
 
 
 def _make_playwright_mocks(page: MagicMock):
@@ -184,6 +193,78 @@ class TestVerifyAndRefreshCookieNavigationTimeout(unittest.TestCase):
         self.assertEqual(context["final_url"], "https://x.com/some/unexpected/route")
         self.assertNotIn("super-secret", str(context))
         self.assertNotIn("fragment-secret", str(context))
+
+
+class TestBrowserLaunchFailureIsIndeterminate(unittest.TestCase):
+    def setUp(self):
+        self.cookies = {"ct0": "old-ct0", "auth_token": "old-auth-token"}
+
+    @patch("src.login._report_indeterminate")
+    @patch("src.login._launch_context")
+    @patch("src.login.sync_playwright")
+    def test_launch_context_failure_returns_indeterminate(
+        self, mock_sync_playwright, mock_launch_context, mock_report
+    ):
+        playwright_cm, _, _ = _make_playwright_mocks(MagicMock())
+        mock_sync_playwright.return_value = playwright_cm
+        error = RuntimeError("chromium failed to launch")
+        mock_launch_context.side_effect = error
+
+        result, refreshed = verify_and_refresh_cookie(self.cookies, proxy=None)
+
+        self.assertEqual(result, VerificationResult.INDETERMINATE)
+        self.assertIsNone(refreshed)
+        mock_report.assert_called_once()
+        self.assertEqual(mock_report.call_args.args[0], "browser_launch")
+        self.assertIs(mock_report.call_args.args[3], error)
+        playwright_cm.__exit__.assert_called_once()
+
+    @patch("src.login._report_indeterminate")
+    @patch("src.login.sync_playwright")
+    def test_sync_playwright_start_failure_returns_indeterminate(
+        self, mock_sync_playwright, mock_report
+    ):
+        mock_sync_playwright.side_effect = RuntimeError("driver start failed")
+
+        result, refreshed = verify_and_refresh_cookie(self.cookies, proxy=None)
+
+        self.assertEqual(result, VerificationResult.INDETERMINATE)
+        self.assertIsNone(refreshed)
+        self.assertEqual(mock_report.call_args.args[0], "browser_launch")
+
+    @patch("src.login.login")
+    @patch("src.login._launch_context")
+    @patch("src.login.sync_playwright")
+    def test_get_cookies_keeps_cached_cookies_and_skips_full_login(
+        self, mock_sync_playwright, mock_launch_context, mock_login
+    ):
+        playwright_cm, _, _ = _make_playwright_mocks(MagicMock())
+        mock_sync_playwright.return_value = playwright_cm
+        mock_launch_context.side_effect = RuntimeError("chromium failed to launch")
+        login_module._verify_cache.clear()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "u.json"
+            cache_path.write_text(json.dumps(self.cookies), encoding="utf-8")
+            with self.assertRaises(IndeterminateVerificationError):
+                get_cookies("u", "p", None, None, cache_path, Path(tmp))
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(saved["ct0"], "old-ct0")
+        self.assertEqual(saved["auth_token"], "old-auth-token")
+        mock_login.assert_not_called()
+
+    @patch("src.login._launch_context")
+    @patch("src.login.sync_playwright")
+    def test_full_login_launch_failure_still_propagates(
+        self, mock_sync_playwright, mock_launch_context
+    ):
+        playwright_cm, _, _ = _make_playwright_mocks(MagicMock())
+        mock_sync_playwright.return_value = playwright_cm
+        mock_launch_context.side_effect = RuntimeError("chromium failed to launch")
+
+        with self.assertRaisesRegex(RuntimeError, "chromium failed to launch"):
+            login_module.login("u", "p", None, None, None, Path("shots"))
 
 
 if __name__ == "__main__":

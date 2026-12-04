@@ -57,7 +57,7 @@ docker run --rm \
 再利用する。
 
 ログイン処理自体が失敗した場合は exit code `1` で終了する。cookie の有効性を
-判定不能だった場合 (timeout / network error 等) は、既存の `ct0`/`auth_token`
+判定不能だった場合 (timeout / network error / cookie 検証時の Chromium 起動失敗等) は、既存の `ct0`/`auth_token`
 を変更せず exit code `2` で終了する。
 
 複数アカウントを同一 IP・同一環境から短時間に連続してログインさせると不正検知を
@@ -91,13 +91,16 @@ once モードと同じ `SENTRY_DSN`/`SENTRY_ENVIRONMENT` が daemon モード�
 
 | ステータスコード | 状況 |
 |---|---|
-| `400` | `username`/`password` 等の必須項目が欠如している |
+| `400` | `username`/`password` 等の必須項目が欠如している、body が JSON object でない、`username` の形式不正、`email`/`otp_secret` が文字列でない、`Content-Length` が不正 (数字以外・負数など) |
+| `408` | body の受信が 30 秒間途絶えた (接続は閉じる) |
+| `413` | `Content-Length` が 64 KiB (65536 バイト) を超えている (接続は閉じる) |
 | `409` | 他のログイン処理の完了を `LOGIN_LOCK_TIMEOUT_SECONDS` 秒待ったが取得できなかった (排他制御により1度に1件のみ処理。待機自体は bounded で、即時 reject はしない) |
 | `500` | ログイン処理自体が失敗 (message とスクリーンショットのパスを含む) |
-| `503` | cookie の有効性を判定不能 (timeout / network error 等)。既存の `ct0`/`auth_token` は変更していない。呼び出し側は現状 fail-fast する設計のため、次回サイクル等での再試行を想定する |
+| `503` | cookie の有効性を判定不能 (timeout / network error / cookie 検証時の Chromium 起動失敗等)。既存の `ct0`/`auth_token` は変更していない。呼び出し側は現状 fail-fast する設計のため、次回サイクル等での再試行を想定する。body は `{"status": "indeterminate", ...}` |
+| `503` | 同時接続数が上限 (32) に達している。body は `{"status": "busy"}`。`GET /healthz` も対象になる |
 
-また `GET /healthz` はプロセスの生存確認用エンドポイントで、常に `200`
-`{"status": "ok"}` を返す。
+また `GET /healthz` はプロセスの生存確認用エンドポイントで、同時接続数が上限に
+達していなければ `200` `{"status": "ok"}` を返す。
 
 待受ポートは環境変数 `PORT` (デフォルト `8080`) で変更可能。変更する場合は
 `docker run -e PORT=... -p <PORT>:<PORT> ...` のように `-e`/`-p` を揃えて指定する。

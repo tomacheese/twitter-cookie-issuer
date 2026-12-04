@@ -1,5 +1,6 @@
 # 任意のレジストリに Docker image を公開または build する。
-# プルリクの作成・更新時に動作する。
+# プルリクの作成・更新時はビルドのみ、main / master への push 時はビルド・push・release を行う。
+# コミットメッセージに [skip ci] を含めると push の実行は起動しない（PAT や App トークンによる bot commit など）。
 
 name: Docker
 
@@ -21,18 +22,21 @@ on:
       - opened
       - synchronize
       - reopened
-      - closed
+  push:
+    branches:
+      - main
+      - master
 
 concurrency:
   # pull_request と pull_request_target の実行が互いにキャンセルされないよう event_name を含める
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.merged == true && 'master' || github.event.pull_request.head.sha }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   post-approval-request:
     name: Post approval request
     runs-on: ubuntu-latest
-    # fork PR に対してのみ承認依頼を投稿する (closed 時は不要)
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && github.event.action != 'closed'
+    # fork PR に対してのみ承認依頼を投稿する
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
     continue-on-error: true
     permissions:
       issues: write
@@ -65,8 +69,8 @@ jobs:
     needs: post-approval-request
     # post-approval-request の結果に関わらず常に実行する
     if: always()
-    # closed でない fork PR に限り、Environment による手動承認を必須とする
-    environment: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && github.event.action != 'closed' && 'fork-pr-build' || '' }}
+    # fork PR に限り、Environment による手動承認を必須とする
+    environment: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && 'fork-pr-build' || '' }}
     permissions: {}
     steps:
       - name: Approval granted
@@ -75,13 +79,20 @@ jobs:
   docker-ci:
     name: Docker CI
     needs: approval-gate
-    if: always() && needs.approval-gate.result == 'success' && (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: always() && needs.approval-gate.result == 'success'
+    permissions:
+      contents: write
+      packages: write
+      deployments: write
+      actions: read
     uses: book000/templates/.github/workflows/reusable-docker.yml@master
     with:
       targets: >-
         [
           { imageName: "tomacheese/twitter-cookie-issuer", context: ".", file: "Dockerfile", packageName: "twitter-cookie-issuer" }
         ]
+      # push のときのみ build・push・release する（プルリクでは build のみ）
+      is-merged: ${{ github.event_name == 'push' }}
       allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
     secrets:
       DOCKER_USERNAME: ${{ github.actor }}

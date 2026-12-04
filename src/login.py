@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -293,8 +294,15 @@ def verify_and_refresh_cookie(
         (VerificationResult, dict | None) のタプル。VALID の場合のみ
         2 要素目に現在の ct0/auth_token を含む dict が入り、それ以外は None。
     """
-    with sync_playwright() as p:
-        browser, context = _launch_context(p, proxy)
+    with ExitStack() as stack:
+        launch_start = time.monotonic()
+        try:
+            p = stack.enter_context(sync_playwright())
+            browser, context = _launch_context(p, proxy)
+        except Exception as exc:
+            elapsed_ms = round((time.monotonic() - launch_start) * 1000)
+            _report_indeterminate("browser_launch", elapsed_ms, None, exc)
+            return VerificationResult.INDETERMINATE, None
         try:
             injection_start = time.monotonic()
             try:

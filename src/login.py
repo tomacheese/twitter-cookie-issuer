@@ -53,12 +53,21 @@ class IndeterminateVerificationError(RuntimeError):
     """
 
 
+class AccountLockedError(IndeterminateVerificationError):
+    """X のアカウントロック / チャレンジ画面 (x.com/account/access) に到達したことを表す例外。
+
+    判定不能の一種として扱い、ct0 / auth_token は変更しない。フルログインは
+    ロックを悪化させうるため行わず、クールダウン中は検証自体も再実行しない。
+    """
+
+
 class VerificationResult(Enum):
-    """保存済み cookie の検証結果を表す 3 状態。"""
+    """保存済み cookie の検証結果を表す。"""
 
     VALID = "valid"
     INVALID = "invalid"
     INDETERMINATE = "indeterminate"
+    ACCOUNT_LOCKED = "account_locked"
 
 
 def _env_number(name: str, default: float) -> float:
@@ -200,6 +209,16 @@ def _is_login_route(url: str) -> bool:
     )
 
 
+def _is_account_lock_route(url: str) -> bool:
+    """URL が X のアカウントロック / チャレンジ画面のものかどうかを判定する。"""
+    return url.startswith("https://x.com/account/access")
+
+
+def _account_lock_cooldown_seconds() -> float:
+    """アカウントロック検知後に cookie 検証を再実行しない秒数 (既定 6 時間、0 で無効)。"""
+    return _env_number("ACCOUNT_LOCK_COOLDOWN_SECONDS", 6 * 3600)
+
+
 def _sanitize_url(url: str) -> str:
     """診断ログ用に URL から query/fragment を除去する。
 
@@ -266,6 +285,20 @@ def _report_indeterminate(
         )
 
 
+def _report_account_locked(elapsed_ms: int, final_url: str | None) -> None:
+    """アカウントロックを判定不能とは別の fingerprint / level で GlitchTip へ通知する。"""
+    with sentry_sdk.new_scope() as scope:
+        scope.fingerprint = ["cookie-verify-account-locked"]
+        scope.set_tag("verify.phase", "account_locked")
+        scope.set_context(
+            "verify", {"elapsed_ms": elapsed_ms, "final_url": final_url}
+        )
+        sentry_sdk.capture_message(
+            "X account locked: challenge page reached (account_locked)",
+            level="error",
+        )
+
+
 def _has_login_form(page) -> bool:
     """login() が実際に使うユーザー名入力欄が画面上に存在するかどうかを判定する。
 
@@ -287,7 +320,7 @@ def verify_and_refresh_cookie(
     """キャッシュされた cookie の有効性を確認する。
 
     ct0/auth_token をブラウザに注入して x.com/home にアクセスし、VALID/
-    INVALID/INDETERMINATE のいずれかに分類する。timeout や network error
+    INVALID/INDETERMINATE/ACCOUNT_LOCKED (x.com/account/access への遷移) のいずれかに分類する。timeout や network error
     だけでは cookie 失効とみなさないための分類。
 
     Returns:
@@ -344,8 +377,10 @@ def verify_and_refresh_cookie(
             # そのため timeout を即
             # cookie 失効扱いにせず、通常成功時と同じページ状態チェックに
             # 委ねる。
-            if navigation_error is not None and not page.url.startswith(
-                "https://x.com/home"
+            if (
+                navigation_error is not None
+                and not page.url.startswith("https://x.com/home")
+                and not _is_account_lock_route(page.url)
             ):
                 elapsed_ms = round((time.monotonic() - navigation_start) * 1000)
                 try:
@@ -367,11 +402,23 @@ def verify_and_refresh_cookie(
                     "auth_token": current_dict.get("auth_token", cookies["auth_token"]),
                 }
 
+            def _locked_result():
+                elapsed_ms = round((time.monotonic() - state_check_start) * 1000)
+                try:
+                    final_url = _sanitize_url(page.url)
+                except Exception:
+                    final_url = None
+                _report_account_locked(elapsed_ms, final_url)
+                return VerificationResult.ACCOUNT_LOCKED, None
+
             if page.url.startswith("https://x.com/home"):
                 return _current_valid_result()
 
             if _is_login_route(page.url):
                 return VerificationResult.INVALID, None
+
+            if _is_account_lock_route(page.url):
+                return _locked_result()
 
             # _has_login_form は最大 2 秒待機する。その間に SPA が /home への
             # 遷移を完了することがあるため、待機後に page.url を再確認する。
@@ -380,6 +427,8 @@ def verify_and_refresh_cookie(
                 return _current_valid_result()
             if login_form_found or _is_login_route(page.url):
                 return VerificationResult.INVALID, None
+            if _is_account_lock_route(page.url):
+                return _locked_result()
 
             elapsed_ms = round((time.monotonic() - state_check_start) * 1000)
             try:
@@ -659,6 +708,25 @@ def _verify_cache_set(username: str, cookies: dict) -> None:
             _verify_cache.pop(username, None)
 
 
+def _account_lock_cooldown_active(cache_path: Path) -> bool:
+    """直近の検証がアカウントロックで、クールダウン期間内かどうかを返す。"""
+    cooldown = _account_lock_cooldown_seconds()
+    metadata = (_read_cache_raw(cache_path) or {}).get("metadata")
+    if cooldown <= 0 or not isinstance(metadata, dict):
+        return False
+    if metadata.get("lastValidationResult") != VerificationResult.ACCOUNT_LOCKED.value:
+        return False
+    try:
+        locked_at = datetime.fromisoformat(metadata["lastValidationAt"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if locked_at.tzinfo is None:
+        locked_at = locked_at.replace(tzinfo=timezone.utc)
+    # 未来の時刻 (時計の巻き戻り等) はクールダウン扱いにせず再検証する。
+    age = (datetime.now(timezone.utc) - locked_at).total_seconds()
+    return 0 <= age < cooldown
+
+
 def _verify_cache_invalidate(username: str) -> None:
     """username の検証キャッシュを破棄する。"""
     with _verify_cache_lock:
@@ -684,6 +752,8 @@ def get_cookies(
             "verify_ms"/"login_ms" キーへ書き込む出力パラメータ (呼び出し側の診断ログ用)。
 
     Raises:
+        AccountLockedError: アカウントロックを検知した場合 (またはクールダウン中)。
+            IndeterminateVerificationError のサブクラスで、ct0/auth_token は変更しない。
         IndeterminateVerificationError: cookie の有効性を確定できなかった場合。
             ct0/auth_token は変更しない。
         LoginError: フルログインに失敗した場合。
@@ -696,6 +766,13 @@ def get_cookies(
             if timing is not None:
                 timing["verify_ms"] = 0.0
             return hit
+        if _account_lock_cooldown_active(cache_path):
+            # lastValidationAt を更新しない (クールダウンを延長しないため)。
+            _verify_cache_invalidate(username)
+            raise AccountLockedError(
+                "アカウントロック (x.com/account/access) を検知済みのため検証をスキップしました。"
+                "ct0 / auth_token は変更していません。"
+            )
         verify_start = time.monotonic()
         try:
             result, latest = verify_and_refresh_cookie(cached, proxy)
@@ -714,6 +791,11 @@ def get_cookies(
             _verify_cache_set(username, latest)
             return latest
         _verify_cache_invalidate(username)
+        if result is VerificationResult.ACCOUNT_LOCKED:
+            raise AccountLockedError(
+                "X のアカウントロック / チャレンジ画面 (x.com/account/access) に到達しました。"
+                "フルログインは行わず、ct0 / auth_token は変更していません。"
+            )
         if result is VerificationResult.INDETERMINATE:
             raise IndeterminateVerificationError(
                 "cookie の有効性を確定できませんでした"

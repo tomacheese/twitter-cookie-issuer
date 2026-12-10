@@ -23,7 +23,12 @@ import sentry_sdk
 
 from .config import COOKIES_PATH, SCREENSHOTS_DIR, ConfigError, load_once_config
 from .error_reporting import init_sentry
-from .login import IndeterminateVerificationError, LoginError, get_cookies
+from .login import (
+    AccountLockedError,
+    IndeterminateVerificationError,
+    LoginError,
+    get_cookies,
+)
 
 # daemon モードでの cookie 保存先 (ユーザー名ごとに別ファイル)。
 COOKIES_DIR = Path("/data/cookies")
@@ -115,6 +120,9 @@ def run_once() -> None:
             cache_path=COOKIES_PATH,
             screenshot_dir=SCREENSHOTS_DIR,
         )
+    except AccountLockedError as error:
+        print(f"アカウントロックを検知しました: {error}", file=sys.stderr)
+        sys.exit(2)
     except IndeterminateVerificationError as error:
         print(f"cookie の検証結果が判定不能でした: {error}", file=sys.stderr)
         sys.exit(2)
@@ -317,6 +325,11 @@ class LoginRequestHandler(BaseHTTPRequestHandler):
                     status, result = 200, "ok"
                     client_disconnected = not self._send_json(
                         status, {"status": "ok", **cookies_result}
+                    )
+                except AccountLockedError as error:
+                    status, result = 503, "account_locked"
+                    client_disconnected = not self._send_json(
+                        status, {"status": "account_locked", "message": str(error)}
                     )
                 except IndeterminateVerificationError as error:
                     status, result = 503, "indeterminate"

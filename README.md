@@ -51,6 +51,7 @@ docker run --rm \
 | `SENTRY_DSN` | 省略可 | 設定するとエラー・ログイン失敗を GlitchTip (Sentry 互換) に送信する |
 | `SENTRY_ENVIRONMENT` | 省略可 | Sentry イベントの environment 値 (未設定時は `production`) |
 | `VERIFY_CACHE_TTL_SECONDS` | 省略可 | daemon モードで cookie 検証 (VALID) の結果をメモリ上にキャッシュする秒数 (既定 `600`、`0` で無効) |
+| `ACCOUNT_LOCK_COOLDOWN_SECONDS` | 省略可 | アカウントロック (`x.com/account/access`) を検知してから cookie 検証を再実行しない秒数 (既定 `21600`、`0` で無効)。クールダウン中は Chromium を起動せず、判定不能と同様に exit code `2` / `503` を返す。ロック解除後にすぐ再検証したい場合は、キャッシュファイルの `metadata` キーを削除するか、`0` を指定して再起動する |
 | `CHROMIUM_LAUNCH_TIMEOUT_MS` | 省略可 | Chromium 起動の timeout (ミリ秒、既定 `60000`。失敗時は 1 回再試行) |
 
 既に有効な `/data/cookies.json` があれば、ブラウザによる再ログインは行わずそのまま
@@ -97,6 +98,7 @@ once モードと同じ `SENTRY_DSN`/`SENTRY_ENVIRONMENT` が daemon モード�
 | `409` | 他のログイン処理の完了を `LOGIN_LOCK_TIMEOUT_SECONDS` 秒待ったが取得できなかった (排他制御により1度に1件のみ処理。待機自体は bounded で、即時 reject はしない) |
 | `500` | ログイン処理自体が失敗 (message とスクリーンショットのパスを含む) |
 | `503` | cookie の有効性を判定不能 (timeout / network error / cookie 検証時の Chromium 起動失敗等)。既存の `ct0`/`auth_token` は変更していない。呼び出し側は現状 fail-fast する設計のため、次回サイクル等での再試行を想定する。body は `{"status": "indeterminate", ...}` |
+| `503` | X のアカウントロック / チャレンジ画面 (`x.com/account/access`) を検知した (クールダウン中の検証スキップを含む)。既存の `ct0`/`auth_token` は変更せず、フルログインも行わない (ロックを悪化させないため)。GlitchTip へは判定不能と別の fingerprint で `error` レベル通知する。body は `{"status": "account_locked", ...}` |
 | `503` | 同時接続数が上限 (32) に達している。body は `{"status": "busy"}`。`GET /healthz` も対象になる |
 
 また `GET /healthz` はプロセスの生存確認用エンドポイントで、同時接続数が上限に
